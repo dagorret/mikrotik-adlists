@@ -51,6 +51,11 @@ def parse(line: str, plain_mode: str, hosts_mode: str):
     s = line.strip().lstrip("\ufeff").strip()
     if not s or s.startswith(("!", "#", "[Adblock")):
         return "comment", []
+    # HaGeZi wildcard format: treat *.domain as a DNS subtree,
+    # including the apex, as in the original generator's policy.
+    if s.startswith("*."):
+        d = normalize(s[2:].split("#", 1)[0].strip())
+        return ("tree", [d]) if d else ("complex", [])
     # DNS Adblock rules: accept only the exact grammar below.
     for prefix, kind in (("@@||", "allow"), ("||", "tree")):
         if s.startswith(prefix):
@@ -261,6 +266,8 @@ def self_test():
 ||a.clean.net^
 ||prune.net^
 ||a.prune.net^
+*.wildcard.example
+*.child.wildcard.example
 0.0.0.0 exact.org alias.org # aliases
 ||conditional.net^$client=foo
 ||cancel.net^
@@ -283,6 +290,9 @@ plain.net
         assert "||example.com^" not in agh and "||ads.example.com^" in agh
         assert "||clean.net^" not in agh and "||a.clean.net^" in agh
         assert "||prune.net^" in agh and "||a.prune.net^" not in agh
+        assert "||wildcard.example^" in agh and "||child.wildcard.example^" not in agh
+        assert parse("*.Bad*Pattern.net", "tree", "exact") == ("complex", [])
+        assert parse("*.Example.com", "tree", "exact") == ("tree", ["example.com"])
         assert "0.0.0.0 a.prune.net" in lines("pihole-hosts.txt")
         assert exact_regex("exact.org") in agh and exact_regex("alias.org") in agh
         assert "||conditional.net^" not in agh and "||cancel.net^" not in agh
