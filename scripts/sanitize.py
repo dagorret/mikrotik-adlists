@@ -1,229 +1,96 @@
 #!/usr/bin/env python3
-import re
+"""Compile DNS blocklists without silently widening conditional rules.
+
+Run from scripts/ as before, or use --base to test in a separate directory.
+Requires idna (same dependency as the original script).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
 import hashlib
+import ipaddress
+import json
 from pathlib import Path
+import re
+import tempfile
+
 import idna
 
-# =========================
-# Base paths
-# =========================
 BASE = Path(__file__).resolve().parents[1]
-
-RAW = BASE / "tmp" / "raw.txt"
-BUILD = BASE / "build"
-BUILD.mkdir(parents=True, exist_ok=True)
-
-WHITELIST_FILE = BASE / "whitelist.txt"
-BLACKLIST_FILE = BASE / "blacklist.txt"
-
-HOST_PREFIXES = ("0.0.0.0 ", "127.0.0.1 ", ":: ", "::1 ")
-DOMAIN_RE = re.compile(
-    r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+DOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+SINKS = {"0.0.0.0", "127.0.0.1", "::", "::1"}
+OUT_FILES = (
+    "domains.txt", "technitium-domains.txt", "pihole-hosts.txt",
+    "technitium-hosts.txt", "unified-adblock.txt", "unified-adguard.txt",
+    "dnsmasq.conf", "unbound.conf", "exact-hosts.txt", "domain-trees.txt",
+    "allow-domains.txt", "unified-adguard-native.txt", "review-rules.txt",
+    "build-report.json",
 )
 
-stats = {
-    "total_lines": 0,
-    "valid_domains": 0,
-    "invalid_domain": 0,
-    "adblock_rules_parsed": 0,
-    "adblock_rules_skipped": 0,
-    "urls": 0,
-    "ips": 0,
-    "empty_or_comment": 0,
-}
 
-def extract_from_adblock(s: str):
-    if s.startswith("@@||"):
-        s = s[4:]
-    elif s.startswith("||"):
-        s = s[2:]
-    else:
-        return None
-
-    if "^" in s:
-        s = s.split("^", 1)[0]
-    if "$" in s:
-        s = s.split("$", 1)[0]
-
-    s = s.strip()
-    if not s or "/" in s or "*" in s:
-        return None
-
-    return s
-
-def to_domain(line: str, *, update_stats: bool = True):
-    s = line.strip().lower()
-    s = s.lstrip("\ufeff").replace("\r", "")
-
-    if update_stats:
-        stats["total_lines"] += 1
-
-    if not s or s.startswith("#") or s.startswith("!"):
-        if update_stats:
-            stats["empty_or_comment"] += 1
-        return None
-
-    for p in HOST_PREFIXES:
-        if s.startswith(p):
-            s = s[len(p):].strip()
-            s = s.split()[0] if s else ""
-            break
-
-    if " #" in s:
-        s = s.split(" #", 1)[0].strip()
-
-    s = s.strip(" <>")
-
-    if s.startswith("*."):
-        s = s[2:]
-
-    if s.endswith("."):
-        s = s[:-1]
-
-    if s.startswith(("http://", "https://")) or "://" in s or "/" in s:
-        if update_stats:
-            stats["urls"] += 1
-        return None
-
-    if s.startswith("||") or s.startswith("@@||"):
-        d = extract_from_adblock(s)
-        if d:
-            if update_stats:
-                stats["adblock_rules_parsed"] += 1
-            s = d
-        else:
-            if update_stats:
-                stats["adblock_rules_skipped"] += 1
-            return None
-
-    if s.startswith(("##", "#@#", "@@")):
-        if update_stats:
-            stats["adblock_rules_skipped"] += 1
-        return None
-
-    if s.startswith("."):
-        if update_stats:
-            stats["invalid_domain"] += 1
-        return None
-
-    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", s):
-        if update_stats:
-            stats["ips"] += 1
-        return None
-
+def normalize(value: str) -> str | None:
+    value = value.strip().lower().removesuffix(".")
     try:
-        s = idna.encode(s).decode("ascii")
-    except Exception:
-        if update_stats:
-            stats["invalid_domain"] += 1
+        ipaddress.ip_address(value)
         return None
-
-    if not DOMAIN_RE.fullmatch(s) or len(s) > 253:
-        if update_stats:
-            stats["invalid_domain"] += 1
+    except ValueError:
+        pass
+    try:
+        value = idna.encode(value, uts46=True, std3_rules=True).decode("ascii")
+    except (idna.IDNAError, UnicodeError):
         return None
+    if len(value) > 253 or not DOMAIN_RE.fullmatch(value):
+        return None
+    return value
 
-    if update_stats:
-        stats["valid_domains"] += 1
-    return s
 
-def is_whitelisted(domain: str, whitelist_set: set) -> bool:
-    """Comprobación de subdominios en O(k) basada en jerarquía de etiquetas."""
-    if domain in whitelist_set:
-        return True
-    parts = domain.split(".")
-    for i in range(1, len(parts) - 1):
-        parent = ".".join(parts[i:])
-        if parent in whitelist_set:
-            return True
-    return False
-
-def sha256sum(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-# =========================
-# Carga de Whitelist y Blacklist
-# =========================
-whitelist = set()
-if WHITELIST_FILE.exists():
-    with WHITELIST_FILE.open(encoding="utf-8", errors="ignore") as wf:
-        for line in wf:
-            d = to_domain(line, update_stats=False)
-            if d:
-                whitelist.add(d)
-
-blacklist = set()
-if BLACKLIST_FILE.exists():
-    with BLACKLIST_FILE.open(encoding="utf-8", errors="ignore") as bf:
-        for line in bf:
-            d = to_domain(line, update_stats=False)
-            if d:
-                blacklist.add(d)
-
-# =========================
-# Procesamiento Principal
-# =========================
-if not RAW.exists():
-    raise SystemExit(f"ERROR: No se encontró el archivo de origen {RAW}")
-
-domains = set()
-with RAW.open(encoding="utf-8", errors="ignore") as fh:
-    for line in fh:
-        d = to_domain(line, update_stats=True)
+def parse(line: str, plain_mode: str, hosts_mode: str):
+    """Return (kind, domains). Never strip unknown Adblock modifiers."""
+    s = line.strip().lstrip("\ufeff").strip()
+    if not s or s.startswith(("!", "#", "[Adblock")):
+        return "comment", []
+    # DNS Adblock rules: accept only the exact grammar below.
+    for prefix, kind in (("@@||", "allow"), ("||", "tree")):
+        if s.startswith(prefix):
+            body = s[len(prefix):]
+            if body.endswith("^"):
+                d = normalize(body[:-1])
+                if d:
+                    return kind, [d]
+            if kind == "tree" and body.endswith("^$badfilter"):
+                d = normalize(body[:-len("^$badfilter")])
+                if d:
+                    return "cancel", [d]
+            return "complex", []
+    # Hosts format can contain several aliases and inline comments.
+    fields = s.split("#", 1)[0].split()
+    if len(fields) >= 2:
+        try:
+            address = ipaddress.ip_address(fields[0])
+        except ValueError:
+            address = None
+        if address is not None:
+            if str(address) not in SINKS:
+                return "mapping", []  # actual IP mapping, not a block
+            names = [normalize(x) for x in fields[1:]]
+            if any(x is None for x in names):
+                # Preserve valid aliases, and report the partially invalid row.
+                return hosts_mode + "_partial", [x for x in names if x]
+            return hosts_mode, names
+    if len(fields) == 1:
+        d = normalize(fields[0])
         if d:
-            domains.add(d)
+            return plain_mode, [d]
+    return "complex" if any(x in s for x in ("*", "$", "^", "|", "@", "/")) else "invalid", []
 
-domains |= blacklist
 
-if whitelist:
-    domains = {d for d in domains if not is_whitelisted(d, whitelist)}
+def ancestors(domain: str):
+    """Strict DNS-label ancestors; no substring matches."""
+    while "." in domain:
+        domain = domain.split(".", 1)[1]
+        yield domain
 
-dom_sorted = sorted(domains)
 
-# =========================
-# Escritura Eficiente de Salidas
-# =========================
-out_files = [
-    "domains.txt",
-    "technitium-domains.txt",
-    "pihole-hosts.txt",
-    "technitium-hosts.txt",
-    "unified-adblock.txt",
-    "unified-adguard.txt",
-    "dnsmasq.conf",
-    "unbound.conf",
-]
-
-handles = {name: open(BUILD / name, "w", encoding="utf-8", newline="\n") for name in out_files}
-handles["unbound.conf"].write("server:\n")
-
-for d in dom_sorted:
-    handles["domains.txt"].write(f"{d}\n")
-    handles["technitium-domains.txt"].write(f"{d}\n")
-    handles["pihole-hosts.txt"].write(f"0.0.0.0 {d}\n")
-    handles["technitium-hosts.txt"].write(f"0.0.0.0 {d}\n")
-    handles["unified-adblock.txt"].write(f"||{d}^\n")
-    handles["unified-adguard.txt"].write(f"||{d}^\n")
-    handles["dnsmasq.conf"].write(f"address=/{d}/0.0.0.0\n")
-    handles["unbound.conf"].write(f'  local-zone: "{d}" always_nxdomain\n')
-
-for h in handles.values():
-    h.close()
-
-with open(BUILD / "SHA256SUMS", "w", encoding="utf-8", newline="\n") as sums:
-    for name in out_files:
-        p = BUILD / name
-        if p.exists():
-            sums.write(f"{sha256sum(p)}  {name}\n")
-
-print(f"Repo base: {BASE}")
-print(f"Dominios finales: {len(dom_sorted)}")
-print(f"Reglas en Whitelist: {len(whitelist)}")
-print(f"Reglas en Blacklist extra: {len(blacklist)}")
-print("Estadísticas:")
-for k, v in stats.items():
-    print(f"  {k}: {v}")
+def covered(domain: str, trees: set[str]) -> bool:
