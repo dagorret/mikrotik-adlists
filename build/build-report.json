@@ -1,0 +1,29 @@
+{
+  "allow_policy": "global subtree allow wins; manual blacklist overrides source badfilter only",
+  "counts": {
+    "allow_trees": 61,
+    "complex": 216637,
+    "flat_names": 73943,
+    "native_exact": 0,
+    "native_exceptions": 0,
+    "native_tree_redundancies_removed": 0,
+    "native_trees": 73943,
+    "nextgen_hash_bytes_64_estimate": 591544,
+    "raw_duplicate_block_entries": 0,
+    "raw_lines": 290605,
+    "removed_by_allow": 0,
+    "review_lines": 216637,
+    "safe_exact": 0,
+    "safe_tree_redundancies_removed": 0,
+    "safe_trees": 73943,
+    "source_badfilter_removed": 0,
+    "technitium_exact_omitted": 0,
+    "tree": 74005,
+    "trees_with_allow_holes": 0,
+    "unique_exact": 0,
+    "unique_trees": 73943,
+    "whitelist_lines": 95
+  },
+  "hosts_mode": "exact",
+  "plain_mode": "tree"
+}
